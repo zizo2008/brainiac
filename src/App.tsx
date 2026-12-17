@@ -1,39 +1,40 @@
-import React, { useState, useRef, useEffect } from 'react';
-import type * as pdfjsLib from 'pdfjs-dist';
-import { getPdfJs } from './utils/pdfjs';
-import { setCache, getCacheData } from './utils/indexedDB';
+import React, { useState, useRef, useEffect, Suspense, lazy } from 'react';
 import { ThemeIcon } from './components/ThemeIcon';
-import { GoogleGenAI } from '@google/genai';
 import { auth, db } from './firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { doc, onSnapshot, updateDoc } from 'firebase/firestore';
-import { getPdfUrl } from './utils/pdfMap';
 import { getUserProfile, updateStats, createUserProfile } from './services/db';
-import { renderQuestionImage } from './utils/pdfParser';
+import {
+  getSubjectPrefix,
+  loadSubjectMetadata,
+  renderQuestionUrl,
+  getCachedQuestionUrl,
+  warmPdfDocument,
+  imageUrlToBase64,
+} from './utils/pdfEngine';
 import { isGlobalPremium, hasPremiumForLevel } from './utils/premium';
 import { UserProfile, Question, Level } from './types';
 import Auth from './components/Auth';
-import TeacherDashboard from './components/TeacherDashboard';
 import StudentDashboard from './components/StudentDashboard';
-import ClassroomView from './components/ClassroomView';
-import Leaderboard from './components/Leaderboard';
-import ClassroomHub from './components/ClassroomHub';
-import MultiplayerSetup from './components/MultiplayerSetup';
-import MultiplayerGame from './components/MultiplayerGame';
-import WholePaperQuiz from './components/WholePaperQuiz';
-import QuestionVault from './components/QuestionVault';
-import BookmarkModal from './components/BookmarkModal';
-import PremiumModal from './components/PremiumModal';
-import AdminDashboard from './components/AdminDashboard';
 import { motion, AnimatePresence } from 'motion/react';
 import Navbar from './components/Navbar';
-import ProfileModal from './components/ProfileModal';
-import { TrimmedImage } from './components/TrimmedImage';
-import SubjectOnboardingModal from './components/SubjectOnboardingModal';
-import FriendHubModal from './components/FriendHubModal';
 import { themes, ThemeName } from './theme';
 
-
+const TeacherDashboard = lazy(() => import('./components/TeacherDashboard'));
+const ClassroomView = lazy(() => import('./components/ClassroomView'));
+const Leaderboard = lazy(() => import('./components/Leaderboard'));
+const ClassroomHub = lazy(() => import('./components/ClassroomHub'));
+const MultiplayerSetup = lazy(() => import('./components/MultiplayerSetup'));
+const MultiplayerGame = lazy(() => import('./components/MultiplayerGame'));
+const WholePaperQuiz = lazy(() => import('./components/WholePaperQuiz'));
+const QuestionVault = lazy(() => import('./components/QuestionVault'));
+const BookmarkModal = lazy(() => import('./components/BookmarkModal'));
+const PremiumModal = lazy(() => import('./components/PremiumModal'));
+const AdminDashboard = lazy(() => import('./components/AdminDashboard'));
+const ProfileModal = lazy(() => import('./components/ProfileModal'));
+const SubjectOnboardingModal = lazy(() => import('./components/SubjectOnboardingModal'));
+const FriendHubModal = lazy(() => import('./components/FriendHubModal'));
+const SupportChat = lazy(() => import('./components/SupportChat'));
 
 interface SaveSlot {
   id: string;
@@ -46,8 +47,6 @@ interface SaveSlot {
 
 type Screen = 'dashboard' | 'classroom' | 'leaderboard' | 'friends' | 'home' | 'quiz' | 'results' | 'multiplayer-setup' | 'multiplayer-game' | 'select_exam' | 'whole_paper_quiz' | 'admin';
 type Subject = 'chemistry' | 'physics' | 'biology' | 'economics' | 'accounting';
-
-import SupportChat from './components/SupportChat';
 
 type ParserState = {
   pageNum: number;
@@ -396,114 +395,7 @@ export default function App() {
   const [isParsingFinished, setIsParsingFinished] = useState(false);
   
   
-  const preloadedPdfsRef = useRef<Record<string, pdfjsLib.PDFDocumentProxy>>({});
-  const preRenderedQuestionsRef = useRef<Record<string, {question: any, image: string}>>({});
-
-  // Map from image URL -> pre-cropped data: URL (or 'loading' while processing)
-  const imageCacheRef = useRef<Map<string, string>>(new Map());
-  const processingSetRef = useRef<Set<string>>(new Set());
-
-  /** Run the trim algorithm in the background and store the result in imageCacheRef */
-  const processAndCacheImage = (url: string): void => {
-    if (imageCacheRef.current.has(url) || processingSetRef.current.has(url)) return;
-    processingSetRef.current.add(url);
-
-    const img = new Image();
-    img.crossOrigin = 'Anonymous';
-    img.onload = () => {
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) {
-          imageCacheRef.current.set(url, url); // fallback: use raw URL
-          processingSetRef.current.delete(url);
-          return;
-        }
-        ctx.drawImage(img, 0, 0);
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = imgData.data;
-
-        let top = 0, bottom = img.height - 1;
-        for (let y = 0; y < img.height; y++) {
-          let count = 0;
-          for (let x = 0; x < img.width; x++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { top = y; break; }
-        }
-        for (let y = img.height - 1; y >= 0; y--) {
-          let count = 0;
-          for (let x = 0; x < img.width; x++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { bottom = y; break; }
-        }
-
-        const marginX = Math.floor(img.width * 0.08);
-        let left = 0, right = img.width - 1;
-        for (let x = marginX; x < img.width - marginX; x++) {
-          let count = 0;
-          for (let y = 0; y < img.height; y++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { left = x; break; }
-        }
-        for (let x = img.width - marginX; x >= marginX; x--) {
-          let count = 0;
-          for (let y = 0; y < img.height; y++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { right = x; break; }
-        }
-
-        const padding = 10;
-        top = Math.max(0, top - padding);
-        bottom = Math.min(img.height - 1, bottom + padding);
-        left = Math.max(0, left - padding);
-        right = Math.min(img.width - 1, right + padding);
-
-        const trimWidth = Math.max(1, right - left + 1);
-        const trimHeight = Math.max(1, bottom - top + 1);
-
-        const out = document.createElement('canvas');
-        out.width = trimWidth;
-        out.height = trimHeight;
-        const outCtx = out.getContext('2d')!;
-        outCtx.fillStyle = '#ffffff';
-        outCtx.fillRect(0, 0, trimWidth, trimHeight);
-        outCtx.drawImage(img, left, top, trimWidth, trimHeight, 0, 0, trimWidth, trimHeight);
-
-        imageCacheRef.current.set(url, out.toDataURL('image/png'));
-      } catch {
-        imageCacheRef.current.set(url, url); // fallback on error
-      } finally {
-        processingSetRef.current.delete(url);
-      }
-    };
-    img.onerror = () => {
-      imageCacheRef.current.set(url, url); // fallback on 404
-      processingSetRef.current.delete(url);
-    };
-    img.src = url;
-  };
-
-  const getImageUrl = (subj: Subject | string, lvl: Level, examIndex: number, qNumber: number): string => {
-    const s = subj.toLowerCase();
-    const prefix = s === 'economics' ? (lvl === 'a_level' ? 'econal' : 'econ')
-      : s === 'accounting' ? (lvl === 'a_level' ? 'accal' : 'accol')
-      : s === 'chemistry' ? (lvl === 'a_level' ? 'chemal' : lvl === 'core' ? 'chemcr' : 'chem')
-      : lvl === 'core' ? s.slice(0,3) + 'cr'
-      : lvl === 'a_level' ? s.slice(0,3) + 'al'
-      : s.slice(0,3);
-    return `/extracted_images/${prefix}/${examIndex}_${qNumber}.png`;
-  };
-
+  const renderRequestIdRef = useRef(0);
   const subjectCachesRef = useRef<Record<string, ParserState>>({});
 
   const getCacheKey = (subj: Subject, lvl: Level) => `${subj}_${lvl}`;
@@ -516,159 +408,82 @@ export default function App() {
     return subjectCachesRef.current[key];
   };
 
-  const getFileName = (subj: Subject, lvl: Level) => {
-    if (subj === 'economics') {
-      if (lvl === 'a_level') return 'econal';
-      return 'econ';
-    }
-    if (subj === 'accounting') {
-      if (lvl === 'a_level') return 'accal';
-      return 'accol';
-    }
-    const baseNames: Record<Subject, string> = {
-      chemistry: 'chem',
-      physics: 'phy',
-      biology: 'bio',
-      economics: 'econ',
-      accounting: 'acc' // Not used but needed for exhaustive record
-    };
-    const base = baseNames[subj];
-    if (lvl === 'core') return `${base}cr`;
-    if (lvl === 'a_level') return `${base}al`;
-    return base;
+  const getFileName = (subj: Subject, lvl: Level) => getSubjectPrefix(subj, lvl);
+
+  const hydrateCacheForSubject = async (subj: Subject, lvl: Level) => {
+    const cache = getCache(subj, lvl);
+    if (cache.validQuestions.length > 0 && cache.isFinished) return cache;
+    const dataset = await loadSubjectMetadata(subj, lvl);
+    cache.validQuestions = dataset.validQuestions;
+    cache.markSchemes = dataset.markSchemes;
+    cache.examCodes = dataset.examCodes;
+    cache.extractedQuestions = dataset.extractedQuestions;
+    cache.isFinished = true;
+    cache.isParsing = false;
+    return cache;
   };
 
+  // Preload question metadata and warm priority + secondary questions via HTTP Range PDF engine
   useEffect(() => {
-    // Preload PDFs in the background for the current level
-    const preloadPdfs = async () => {
+    let cancelled = false;
+    const timer = setTimeout(async () => {
       const allSubjects: Subject[] = ['chemistry', 'physics', 'biology', 'economics', 'accounting'];
-      
-      const loadQueue: { subj: Subject, lvl: Level }[] = [];
-      
-      if (userProfile?.prioritizedSubjects && userProfile.prioritizedSubjects.length > 0) {
-        userProfile.prioritizedSubjects.forEach(p => {
-          const levelsToLoad = p.levels && p.levels.length > 0 ? p.levels : ((p as any).level ? [(p as any).level as Level] : ['extended' as Level]);
-          levelsToLoad.forEach(lvl => {
-            if (!loadQueue.some(q => q.subj === p.subject && q.lvl === lvl)) {
-              loadQueue.push({ subj: p.subject as Subject, lvl });
-            }
-          });
-        });
-      }
-      
-      allSubjects.forEach(subj => {
-        if (!loadQueue.some(q => q.subj === subj && q.lvl === level)) {
-          loadQueue.push({ subj, lvl: level });
-        }
-      });
-      
-      for (const { subj, lvl } of loadQueue) {
-        try {
-          const fileName = getFileName(subj, lvl);
-          const cacheKey = getCacheKey(subj, lvl);
-          
-          // Skip if already preloaded
-          if (preloadedPdfsRef.current[fileName]) continue;
-          
-          const cachedKey = `parsed_${subj}_${lvl}`;
-          const cachedData = await getCacheData(cachedKey);
-
-          if (cachedData) {
-            const cache = getCache(subj, lvl);
-            cache.validQuestions = cachedData.validQuestions || [];
-            cache.markSchemes = cachedData.markSchemes || {};
-            cache.examCodes = cachedData.examCodes || {};
-            cache.extractedQuestions = cachedData.extractedQuestions || [];
-            cache.isFinished = true;
-            cache.isParsing = false;
-            
-          } else {
-            // Fetch pre-parsed JSON
-            try {
-              const res = await fetch(`/data/${fileName}.json`);
-              if (res.ok) {
-                const data = await res.json();
-                const cache = getCache(subj, lvl);
-                cache.validQuestions = data.validQuestions || [];
-                cache.markSchemes = data.markSchemes || {};
-                cache.examCodes = data.examCodes || {};
-                cache.extractedQuestions = data.extractedQuestions || [];
-                cache.isFinished = true;
-                cache.isParsing = false;
-                
-                await setCache(cachedKey, {
-                  validQuestions: cache.validQuestions,
-                  markSchemes: cache.markSchemes,
-                  examCodes: cache.examCodes,
-                  extractedQuestions: cache.extractedQuestions
-                });
-                
-                console.log(`Loaded ${cache.validQuestions.length} pre-parsed questions for ${subj} ${lvl}`);
-              }
-            } catch (err) {
-              console.error(`Failed to load pre-parsed JSON for ${subj} ${lvl}:`, err);
-            }
-          }
-          // (PDF loading and rendering logic has been moved to build-time script)
-        } catch (e) {
-          console.error(`Failed to preload ${subj} for level ${lvl}:`, e);
-        }
-        // Wait a bit between starting background parsing tasks to prevent initial lag
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      }
-    };
-    // Start preloading after a short delay to prioritize initial render
-    setTimeout(preloadPdfs, 1000);
-  }, [level, userProfile?.prioritizedSubjects]); // Re-run when level or prioritized subjects change
-
-  // Pre-process images for all subjects when question data is ready
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      const allSubjects: Subject[] = ['chemistry', 'physics', 'biology', 'economics', 'accounting'];
-
-      // Build an ordered list: prioritized subjects first (4 images each), then the rest (2 images each)
       const prioritized: { subj: Subject; lvl: Level; count: number }[] = [];
       const rest: { subj: Subject; lvl: Level; count: number }[] = [];
-
-      const prioritizedSubjectNames = new Set<string>();
+      const seenKeys = new Set<string>();
 
       if (userProfile?.prioritizedSubjects && userProfile.prioritizedSubjects.length > 0) {
-        userProfile.prioritizedSubjects.forEach(p => {
+        userProfile.prioritizedSubjects.forEach((p) => {
           const subj = p.subject as Subject;
-          const lvls = p.levels && p.levels.length > 0 ? p.levels : [(p as any).level || 'extended'];
-          lvls.forEach((lvl: Level) => {
-            prioritized.push({ subj, lvl, count: 4 });
+          const lvls: Level[] =
+            p.levels && p.levels.length > 0
+              ? p.levels
+              : [((p as any).level as Level) || 'extended'];
+          lvls.forEach((lvl) => {
+            const k = `${subj}_${lvl}`;
+            if (!seenKeys.has(k)) {
+              seenKeys.add(k);
+              prioritized.push({ subj, lvl, count: 4 });
+            }
           });
-          prioritizedSubjectNames.add(subj);
         });
       }
 
-      // All other subjects at the current level get 2 warm-up images
-      allSubjects.forEach(subj => {
-        if (!prioritizedSubjectNames.has(subj)) {
+      allSubjects.forEach((subj) => {
+        const k = `${subj}_${level}`;
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
           rest.push({ subj, lvl: level, count: 2 });
         }
       });
 
-      // Process in order: priority subjects first, then the rest
-      // Stagger them slightly so we don't hammer the browser all at once
-      let delay = 0;
-      [...prioritized, ...rest].forEach(({ subj, lvl, count }) => {
-        setTimeout(() => {
-          const cache = getCache(subj, lvl);
-          if (cache.validQuestions.length === 0) return;
-          const pool = [...cache.validQuestions];
-          const picks: Question[] = [];
-          for (let i = 0; i < count && pool.length > 0; i++) {
-            const idx = Math.floor(Math.random() * pool.length);
-            picks.push(pool.splice(idx, 1)[0]);
-          }
-          picks.forEach(q => processAndCacheImage(getImageUrl(subj, lvl, q.examIndex, q.qNumber)));
-        }, delay);
-        delay += 300; // 300ms between each subject so we don't block the UI
-      });
-    }, 2500); // Wait for question data to be loaded first
-    return () => clearTimeout(timer);
+      const queue = [...prioritized, ...rest];
+
+      // Fetch lightweight JSON metadata in parallel first
+      await Promise.allSettled(
+        queue.map(({ subj, lvl }) => hydrateCacheForSubject(subj, lvl))
+      );
+
+      if (cancelled) return;
+
+      // Queue low-priority PDF slice renders (4 for priority subjects, 2 for others)
+      for (const { subj, lvl, count } of queue) {
+        if (cancelled) return;
+        const cache = getCache(subj, lvl);
+        if (cache.validQuestions.length === 0) continue;
+        const pool = [...cache.validQuestions];
+        for (let i = 0; i < count && pool.length > 0; i++) {
+          const idx = Math.floor(Math.random() * pool.length);
+          const q = pool.splice(idx, 1)[0];
+          renderQuestionUrl(subj, lvl, q, { priority: 'low' }).catch(() => {});
+        }
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [userProfile?.prioritizedSubjects, level]);
 
   const [questions, setQuestions] = useState<Question[]>([]);
@@ -745,38 +560,36 @@ export default function App() {
     try {
       if (quizMode === 'whole_paper') {
         setScreen('select_exam');
+        const hydrated = await hydrateCacheForSubject(subj, level);
+        setQuestions([...hydrated.validQuestions]);
+        setAvailableExams(
+          Object.entries(hydrated.examCodes).map(([index, code]) => ({
+            index: Number(index),
+            code: code as string,
+          }))
+        );
+        setIsParsingFinished(true);
+        warmPdfDocument(subj, level);
       } else if (vaultQuestion) {
         setScreen('quiz');
         setCurrentQuestion(vaultQuestion);
-        setQuestionImage('loading');
+        setQuestionImage(null);
+        setImageLoaded(false);
         setEliminatedOptions([]);
         setShowHintTip(false);
         setHintTipText('');
         setHintTimer(0);
-        const subj = vaultQuestion.subject || '';
-        const vlevel = vaultQuestion.level || 'o_level';
-        const prefix = subj === 'economics' ? (vlevel === 'a_level' ? 'econal' : 'econ') : subj === 'accounting' ? (vlevel === 'a_level' ? 'accal' : 'accol') : subj === 'chemistry' ? (vlevel === 'a_level' ? 'chemal' : vlevel === 'core' ? 'chemcr' : 'chem') : vlevel === 'core' ? subj.slice(0,3) + 'cr' : vlevel === 'a_level' ? subj.slice(0,3) + 'al' : subj.slice(0,3);
-        setQuestionImage(`/extracted_images/${prefix}/${vaultQuestion.examIndex}_${vaultQuestion.qNumber}.png`);
-      } else {
-        if (cache.validQuestions.length === 0) {
-          try {
-            const res = await fetch(`/data/${fileName}.json`);
-            if (res.ok) {
-              const data = await res.json();
-              cache.validQuestions = data.validQuestions || [];
-              cache.markSchemes = data.markSchemes || {};
-              cache.examCodes = data.examCodes || {};
-              cache.extractedQuestions = data.extractedQuestions || [];
-              cache.isFinished = true;
-              cache.isParsing = false;
-              
-              console.log(`Priority loaded ${cache.validQuestions.length} pre-parsed questions for ${subj} ${level}`);
-            }
-          } catch (err) {
-            console.error("Failed to load pre-parsed JSON on demand", err);
-          }
+        const vSubj = vaultQuestion.subject || subj;
+        const vLevel = vaultQuestion.level === 'o_level' ? 'extended' : (vaultQuestion.level || level);
+        const reqId = ++renderRequestIdRef.current;
+        const url = await renderQuestionUrl(vSubj, vLevel, vaultQuestion, { priority: 'high' });
+        if (renderRequestIdRef.current === reqId) {
+          setQuestionImage(url);
+          setImageLoaded(true);
         }
-        
+      } else {
+        await hydrateCacheForSubject(subj, level);
+
         if (cache.validQuestions.length > 0) {
           if (restoreState) {
             setStats(restoreState.stats);
@@ -840,7 +653,7 @@ export default function App() {
 
     let nextQ: Question;
 
-    // Pull from queue if available, otherwise generate instantly
+    // Prefer an already-cached question from newUpcoming or availableQs when starting cold so Q1 is instant
     if (newUpcoming.length > 0) {
       nextQ = newUpcoming.shift()!;
     } else {
@@ -848,15 +661,21 @@ export default function App() {
         setScreen('results');
         return;
       }
-      nextQ = availableQs[Math.floor(Math.random() * availableQs.length)];
-      availableQs = availableQs.filter(q => q !== nextQ);
+      const cachedCandidate = availableQs.find((q) =>
+        Boolean(getCachedQuestionUrl(activeSubject, level, q))
+      );
+      nextQ = cachedCandidate || availableQs[Math.floor(Math.random() * availableQs.length)];
+      availableQs = availableQs.filter((q) => q !== nextQ);
     }
 
-    // Refill the queue so there's always 4 items
+    // Refill the queue so there's always 4 items ahead (prefer any remaining pre-warmed items first)
     while (newUpcoming.length < 4 && availableQs.length > 0) {
-      const randomQ = availableQs[Math.floor(Math.random() * availableQs.length)];
-      newUpcoming.push(randomQ);
-      availableQs = availableQs.filter(q => q !== randomQ);
+      const warmCandidate = availableQs.find((q) =>
+        Boolean(getCachedQuestionUrl(activeSubject, level, q))
+      );
+      const picked = warmCandidate || availableQs[Math.floor(Math.random() * availableQs.length)];
+      newUpcoming.push(picked);
+      availableQs = availableQs.filter((q) => q !== picked);
     }
 
     setUpcomingQuestions(newUpcoming);
@@ -866,35 +685,31 @@ export default function App() {
     newAskedIds.add(`${nextQ.examIndex}-${nextQ.qNumber}`);
     setAskedQuestionIds(newAskedIds);
 
-    // Kick off background image processing for the entire upcoming queue
-    newUpcoming.forEach(q => processAndCacheImage(getImageUrl(activeSubject, level, q.examIndex, q.qNumber)));
-
-    // Set image URL — if already cached, it shows instantly; otherwise loader shows
-    const rawUrl = getImageUrl(activeSubject, level, nextQ.examIndex, nextQ.qNumber);
-    const cached = imageCacheRef.current.get(rawUrl);
+    const reqId = ++renderRequestIdRef.current;
+    const cached = getCachedQuestionUrl(activeSubject, level, nextQ);
     if (cached) {
       setQuestionImage(cached);
       setImageLoaded(true);
     } else {
-      // Start processing and show a loading state
       setImageLoaded(false);
-      processAndCacheImage(rawUrl);
-      // Poll until the image is ready (max 8 seconds)
-      let attempts = 0;
-      const poll = setInterval(() => {
-        attempts++;
-        const ready = imageCacheRef.current.get(rawUrl);
-        if (ready) {
-          clearInterval(poll);
-          setQuestionImage(ready);
-          setImageLoaded(true);
-        } else if (attempts > 80) {
-          clearInterval(poll);
-          setQuestionImage(rawUrl); // fallback to raw URL
-          setImageLoaded(true);
-        }
-      }, 100);
+      renderQuestionUrl(activeSubject, level, nextQ, { priority: 'high' })
+        .then((url) => {
+          if (renderRequestIdRef.current === reqId) {
+            setQuestionImage(url);
+            setImageLoaded(true);
+          }
+        })
+        .catch(() => {
+          if (renderRequestIdRef.current === reqId) {
+            setImageLoaded(true);
+          }
+        });
     }
+
+    // Kick off background renders for the 4-question lookahead buffer
+    newUpcoming.forEach((q) => {
+      renderQuestionUrl(activeSubject, level, q, { priority: 'low' }).catch(() => {});
+    });
   };
 
   const handleAnswer = async (ans: string) => {
@@ -956,31 +771,35 @@ export default function App() {
   };
 
   const generateExplanation = async () => {
-    if (!questionImage || !currentQuestion || !selectedAnswer) return;
+    const useTextOnly = Boolean(!currentQuestion?.hasDiagram && currentQuestion?.text);
+    if (!currentQuestion || !selectedAnswer || (!useTextOnly && !questionImage)) return;
     
     setIsExplaining(true);
     setExplanation(null);
     setErrorMessage(null);
     
     try {
+      const { GoogleGenAI } = await import('@google/genai');
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const base64Data = questionImage.split(',')[1];
+      const promptText = useTextOnly
+        ? `The user was asked this multiple choice question:\n\n${currentQuestion.text}\n\nThe correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`
+        : `The user was asked this multiple choice question. The correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`;
+
+      const parts = useTextOnly
+        ? [{ text: promptText }]
+        : [
+            {
+              inlineData: {
+                mimeType: "image/webp",
+                data: await imageUrlToBase64(questionImage!)
+              }
+            },
+            { text: promptText }
+          ];
       
       const response = await ai.models.generateContent({
         model: "gemini-3-flash-preview",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: "image/png",
-                data: base64Data
-              }
-            },
-            {
-              text: `The user was asked this multiple choice question. The correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`
-            }
-          ]
-        },
+        contents: { parts },
         config: {
           systemInstruction: "Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³)."
         }
@@ -996,7 +815,8 @@ export default function App() {
   };
 
   const handleSendFollowUp = async () => {
-    if (!followUpInput.trim() || !questionImage || !currentQuestion || !selectedAnswer || !explanation) return;
+    const useTextOnly = Boolean(!currentQuestion?.hasDiagram && currentQuestion?.text);
+    if (!followUpInput.trim() || !currentQuestion || !selectedAnswer || !explanation || (!useTextOnly && !questionImage)) return;
 
     const newUserMsg = followUpInput.trim();
     setFollowUpInput('');
@@ -1004,23 +824,28 @@ export default function App() {
     setIsSendingFollowUp(true);
 
     try {
+      const { GoogleGenAI } = await import('@google/genai');
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const base64Data = questionImage.split(',')[1];
+      const initialPrompt = useTextOnly
+        ? `The user was asked this multiple choice question:\n\n${currentQuestion.text}\n\nThe correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`
+        : `The user was asked this multiple choice question. The correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`;
+
+      const initialParts = useTextOnly
+        ? [{ text: initialPrompt }]
+        : [
+            {
+              inlineData: {
+                mimeType: "image/webp",
+                data: await imageUrlToBase64(questionImage!)
+              }
+            },
+            { text: initialPrompt }
+          ];
 
       const contents = [
         {
           role: 'user',
-          parts: [
-            {
-              inlineData: {
-                mimeType: "image/png",
-                data: base64Data
-              }
-            },
-            {
-              text: `The user was asked this multiple choice question. The correct answer is ${currentQuestion.answer}. The user selected ${selectedAnswer}. Provide a very short, concise explanation (1-3 sentences) of why ${currentQuestion.answer} is the correct answer. Do NOT use LaTeX or markdown math formatting (like $ or \\text). Use plain text and unicode characters for formulas and units (e.g., CH₃COOH, 60 g/mol, 250 cm³, 2 mol/dm³).`
-            }
-          ]
+          parts: initialParts
         },
         {
           role: 'model',
@@ -2074,7 +1899,7 @@ export default function App() {
                         <div className="flex flex-col gap-4">
                           <div className="w-full bg-white rounded-2xl p-4 flex items-center justify-center">
                             {ans.questionImage ? (
-                              <TrimmedImage src={ans.questionImage} alt="Question" className="max-h-48 max-w-full mx-auto object-contain" />
+                              <img src={ans.questionImage} alt="Question" className="max-h-48 max-w-full mx-auto object-contain" />
                             ) : (
                               <div className="text-xs text-gray-400 italic">No preview available</div>
                             )}
@@ -2108,12 +1933,14 @@ export default function App() {
 
       {/* Bookmark Modal */}
       {showBookmarkModal && subject && currentQuestion && (
-        <BookmarkModal 
-          subject={subject}
-          questionData={currentQuestion}
-          onClose={() => setShowBookmarkModal(false)}
-          activeTheme={activeTheme}
-        />
+        <Suspense fallback={null}>
+          <BookmarkModal 
+            subject={subject}
+            questionData={currentQuestion}
+            onClose={() => setShowBookmarkModal(false)}
+            activeTheme={activeTheme}
+          />
+        </Suspense>
       )}
 
       {/* Error Modal */}
@@ -2180,60 +2007,64 @@ export default function App() {
             isAdminUnlocked={isAdminUnlocked || userProfile?.role === 'admin'}
             onOpenAdmin={() => setScreen('admin')}
           />
-          <AnimatePresence>
-            {isProfileModalOpen && (
-              <ProfileModal 
-                isOpen={isProfileModalOpen}
-                onClose={() => setIsProfileModalOpen(false)}
-                userProfile={userProfile}
-                onLogout={handleLogout}
-                isGuest={isGuest && !user}
-                profileLoaded={profileLoaded}
-                activeTheme={activeTheme}
-                setActiveTheme={setActiveTheme}
-              />
+          <Suspense fallback={null}>
+            <AnimatePresence>
+              {isProfileModalOpen && (
+                <ProfileModal 
+                  isOpen={isProfileModalOpen}
+                  onClose={() => setIsProfileModalOpen(false)}
+                  userProfile={userProfile}
+                  onLogout={handleLogout}
+                  isGuest={isGuest && !user}
+                  profileLoaded={profileLoaded}
+                  activeTheme={activeTheme}
+                  setActiveTheme={setActiveTheme}
+                />
+              )}
+            </AnimatePresence>
+            <AnimatePresence>
+              {isSubjectOnboardingModalOpen && (
+                <SubjectOnboardingModal 
+                  isOpen={isSubjectOnboardingModalOpen}
+                  onClose={() => setIsSubjectOnboardingModalOpen(false)}
+                  userProfile={userProfile}
+                  activeTheme={activeTheme}
+                />
+              )}
+            </AnimatePresence>
+            <AnimatePresence>
+              {isFriendHubModalOpen && (
+                <FriendHubModal 
+                  isOpen={isFriendHubModalOpen}
+                  onClose={() => setIsFriendHubModalOpen(false)}
+                  currentUser={userProfile}
+                  onLogout={handleLogout}
+                  isGuest={isGuest && !user}
+                  profileLoaded={profileLoaded}
+                  activeTheme={activeTheme}
+                />
+              )}
+            </AnimatePresence>
+            <AnimatePresence>
+              {showPremiumModal && (
+                <PremiumModal 
+                  user={userProfile}
+                  onClose={() => setShowPremiumModal(false)}
+                  activeTheme={activeTheme}
+                />
+              )}
+            </AnimatePresence>
+            {userProfile && userProfile.role !== 'admin' && (
+              <SupportChat user={userProfile} activeTheme={activeTheme} />
             )}
-          </AnimatePresence>
-          <AnimatePresence>
-            {isSubjectOnboardingModalOpen && (
-              <SubjectOnboardingModal 
-                isOpen={isSubjectOnboardingModalOpen}
-                onClose={() => setIsSubjectOnboardingModalOpen(false)}
-                userProfile={userProfile}
-                activeTheme={activeTheme}
-              />
-            )}
-          </AnimatePresence>
-          <AnimatePresence>
-            {isFriendHubModalOpen && (
-              <FriendHubModal 
-                isOpen={isFriendHubModalOpen}
-                onClose={() => setIsFriendHubModalOpen(false)}
-                currentUser={userProfile}
-                onLogout={handleLogout}
-                isGuest={isGuest && !user}
-                profileLoaded={profileLoaded}
-                activeTheme={activeTheme}
-              />
-            )}
-          </AnimatePresence>
-          <AnimatePresence>
-            {showPremiumModal && (
-              <PremiumModal 
-                user={userProfile}
-                onClose={() => setShowPremiumModal(false)}
-                activeTheme={activeTheme}
-              />
-            )}
-          </AnimatePresence>
-          {userProfile && userProfile.role !== 'admin' && (
-            <SupportChat user={userProfile} activeTheme={activeTheme} />
-          )}
+          </Suspense>
         </>
       )}
 
       <div className={`flex-1 overflow-hidden ${(user || isGuest) ? 'pt-16' : ''}`}>
-        {renderScreen()}
+        <Suspense fallback={<div className={`min-h-screen flex items-center justify-center ${themes[activeTheme].wrapper} ${themes[activeTheme].textSecondary}`}>Loading...</div>}>
+          {renderScreen()}
+        </Suspense>
       </div>
       
       {/* Background image pre-processing happens via processAndCacheImage — no DOM elements needed */}

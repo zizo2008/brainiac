@@ -1,11 +1,11 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { ThemeIcon } from './ThemeIcon';
-import { GoogleGenAI } from '@google/genai';
 import { ThemeName, themes } from '../theme';
 import { motion } from 'motion/react';
 import { Question } from '../types';
 import BookmarkModal from './BookmarkModal';
 import { isGlobalPremium, hasPremiumForLevel } from '../utils/premium';
+import { renderQuestionUrl, getCachedQuestionUrl, imageUrlToBase64 } from '../utils/pdfEngine';
 
 interface WholePaperQuizProps {
   questions: Question[];
@@ -20,85 +20,6 @@ interface WholePaperQuizProps {
   activeTheme: ThemeName;
   instantFeedback?: boolean;
   level?: string;
-}
-
-/** Runs the whitespace trim algorithm on a URL and returns a cropped data: URL */
-function processImage(url: string): Promise<string> {
-  return new Promise((resolve) => {
-    const img = new Image();
-    img.crossOrigin = 'Anonymous';
-    img.onload = () => {
-      try {
-        const canvas = document.createElement('canvas');
-        canvas.width = img.width;
-        canvas.height = img.height;
-        const ctx = canvas.getContext('2d', { willReadFrequently: true });
-        if (!ctx) { resolve(url); return; }
-        ctx.drawImage(img, 0, 0);
-        const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
-        const data = imgData.data;
-
-        let top = 0, bottom = img.height - 1;
-        for (let y = 0; y < img.height; y++) {
-          let count = 0;
-          for (let x = 0; x < img.width; x++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { top = y; break; }
-        }
-        for (let y = img.height - 1; y >= 0; y--) {
-          let count = 0;
-          for (let x = 0; x < img.width; x++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { bottom = y; break; }
-        }
-
-        const marginX = Math.floor(img.width * 0.08);
-        let left = 0, right = img.width - 1;
-        for (let x = marginX; x < img.width - marginX; x++) {
-          let count = 0;
-          for (let y = 0; y < img.height; y++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { left = x; break; }
-        }
-        for (let x = img.width - marginX; x >= marginX; x--) {
-          let count = 0;
-          for (let y = 0; y < img.height; y++) {
-            const i = (y * img.width + x) * 4;
-            if (data[i+3] > 0 && (data[i] < 200 || data[i+1] < 200 || data[i+2] < 200)) count++;
-          }
-          if (count > 5) { right = x; break; }
-        }
-
-        const padding = 10;
-        top = Math.max(0, top - padding);
-        bottom = Math.min(img.height - 1, bottom + padding);
-        left = Math.max(0, left - padding);
-        right = Math.min(img.width - 1, right + padding);
-
-        const trimWidth = Math.max(1, right - left + 1);
-        const trimHeight = Math.max(1, bottom - top + 1);
-
-        const out = document.createElement('canvas');
-        out.width = trimWidth;
-        out.height = trimHeight;
-        const outCtx = out.getContext('2d')!;
-        outCtx.fillStyle = '#ffffff';
-        outCtx.fillRect(0, 0, trimWidth, trimHeight);
-        outCtx.drawImage(img, left, top, trimWidth, trimHeight, 0, 0, trimWidth, trimHeight);
-        resolve(out.toDataURL('image/png'));
-      } catch {
-        resolve(url);
-      }
-    };
-    img.onerror = () => resolve(url);
-    img.src = url;
-  });
 }
 
 export default function WholePaperQuiz({
@@ -127,52 +48,57 @@ export default function WholePaperQuiz({
   const [explanation, setExplanation] = useState<string | null>(null);
   const [isExplaining, setIsExplaining] = useState(false);
 
-  const sortedQuestions = [...questions].sort((a, b) => a.qNumber - b.qNumber);
+  const sortedQuestions = useMemo(
+    () => [...questions].sort((a, b) => a.qNumber - b.qNumber),
+    [questions]
+  );
   const currentQuestion = sortedQuestions[currentIndex];
 
-  const getPrefix = (subj: string, lvl?: string) => {
-    const s = subj.toLowerCase();
-    if (s === 'economics') return lvl === 'a_level' ? 'econal' : 'econ';
-    if (s === 'accounting') return lvl === 'a_level' ? 'accal' : 'accol';
-    if (s === 'chemistry') return lvl === 'a_level' ? 'chemal' : lvl === 'core' ? 'chemcr' : 'chem';
-    if (lvl === 'core') return s.slice(0, 3) + 'cr';
-    if (lvl === 'a_level') return s.slice(0, 3) + 'al';
-    return s.slice(0, 3);
-  };
-
-  const getImgUrl = (q: Question) =>
-    `/extracted_images/${getPrefix(subject, level)}/${q.examIndex}_${q.qNumber}.png`;
-
-  const cacheImage = (q: Question) => {
-    if (processingRef.current.has(q.qNumber) || imageMap[q.qNumber]) return;
+  const cacheImage = (q: Question, priority: 'high' | 'low' = 'low') => {
+    if (imageMap[q.qNumber]) return;
+    const hit = getCachedQuestionUrl(subject, level, q);
+    if (hit) {
+      setImageMap((prev) => (prev[q.qNumber] ? prev : { ...prev, [q.qNumber]: hit }));
+      return;
+    }
+    if (processingRef.current.has(q.qNumber) && priority === 'low') return;
     processingRef.current.add(q.qNumber);
-    processImage(getImgUrl(q)).then(dataUrl => {
-      setImageMap(prev => ({ ...prev, [q.qNumber]: dataUrl }));
-      processingRef.current.delete(q.qNumber);
-    });
+    renderQuestionUrl(subject, level, q, { priority, cachePage: true })
+      .then((blobUrl) => {
+        if (blobUrl) {
+          setImageMap((prev) => ({ ...prev, [q.qNumber]: blobUrl }));
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        processingRef.current.delete(q.qNumber);
+      });
   };
 
-  // Pre-process current + next 4 questions whenever currentIndex changes
+  // Pre-render current question at high priority + next 4 with shared page caching
   useEffect(() => {
     for (let offset = 0; offset <= 4; offset++) {
       const q = sortedQuestions[currentIndex + offset];
-      if (q) cacheImage(q);
+      if (q) cacheImage(q, offset === 0 ? 'high' : 'low');
     }
     setExplanation(null);
     setIsExplaining(false);
-  }, [currentIndex, sortedQuestions.length]);
+  }, [currentIndex, sortedQuestions]);
 
-  // Background: process all questions gradually (150ms apart)
+  // Background: pre-render remaining questions in the paper using shared page cache
   useEffect(() => {
     if (sortedQuestions.length === 0) return;
     let i = 0;
     const timer = setInterval(() => {
-      if (i >= sortedQuestions.length) { clearInterval(timer); return; }
-      cacheImage(sortedQuestions[i]);
+      if (i >= sortedQuestions.length) {
+        clearInterval(timer);
+        return;
+      }
+      cacheImage(sortedQuestions[i], 'low');
       i++;
-    }, 150);
+    }, 120);
     return () => clearInterval(timer);
-  }, [sortedQuestions.length]);
+  }, [sortedQuestions]);
 
   const handleAnswer = (option: string) => {
     if (!currentQuestion || isSubmitted) return;
@@ -224,17 +150,23 @@ export default function WholePaperQuiz({
 
   const generateExplanation = async () => {
     const qImage = currentQuestion ? imageMap[currentQuestion.qNumber] : null;
-    if (!currentQuestion || !qImage) return;
+    const useTextOnly = Boolean(!currentQuestion?.hasDiagram && currentQuestion?.text);
+    if (!currentQuestion || (!useTextOnly && !qImage)) return;
     setIsExplaining(true);
     try {
+      const { GoogleGenAI } = await import('@google/genai');
       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-      const base64Data = qImage.split(',')[1];
+      const contents = useTextOnly
+        ? [
+            `Explain step-by-step why the correct answer to this ${subject} multiple choice question is ${currentQuestion.answer}. Keep it concise and educational.\n\nQuestion:\n${currentQuestion.text}`
+          ]
+        : [
+            { inlineData: { data: await imageUrlToBase64(qImage!), mimeType: 'image/webp' } },
+            `Explain step-by-step why the correct answer to this ${subject} multiple choice question is ${currentQuestion.answer}. Keep it concise and educational.`
+          ];
       const response = await ai.models.generateContent({
         model: 'gemini-2.5-flash',
-        contents: [
-          { inlineData: { data: base64Data, mimeType: 'image/png' } },
-          `Explain step-by-step why the correct answer to this ${subject} multiple choice question is ${currentQuestion.answer}. Keep it concise and educational.`
-        ]
+        contents
       });
       setExplanation(response.text);
     } catch {

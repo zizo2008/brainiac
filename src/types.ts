@@ -15,6 +15,8 @@ export interface Question {
   endY: number;
   answer?: string;
   examCode?: string;
+  text?: string;
+  hasDiagram?: boolean;
 }
 
 export interface UserProfile {

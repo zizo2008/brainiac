@@ -33,10 +33,40 @@ export default defineConfig(({mode}) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-          globIgnores: ['**/extracted_images/**']
+          globIgnores: ['**/extracted_images/**', '**/brain-*/**', '**/*.pdf', '**/*.zip'],
+          navigateFallbackDenylist: [/^\/.*\.pdf$/i, /^\/data\/.*\.json$/i],
+          runtimeCaching: [
+            {
+              urlPattern: /\/data\/.*\.json$/i,
+              handler: 'StaleWhileRevalidate',
+              options: {
+                cacheName: 'brainiac-question-metadata',
+                expiration: {
+                  maxEntries: 25,
+                  maxAgeSeconds: 60 * 60 * 24 * 30,
+                },
+              },
+            },
+          ],
         }
       })
     ],
+    build: {
+      target: 'es2020',
+      rollupOptions: {
+        output: {
+          manualChunks(id) {
+            if (!id.includes('node_modules')) return;
+            if (id.includes('pdfjs-dist')) return 'vendor-pdfjs';
+            if (id.includes('@google/genai')) return 'vendor-genai';
+            if (id.includes('firebase') || id.includes('@firebase')) return 'vendor-firebase';
+            if (id.includes('motion') || id.includes('framer-motion')) return 'vendor-motion';
+            if (id.includes('lucide-react')) return 'vendor-icons';
+            if (id.includes('react-dom') || id.includes('react/')) return 'vendor-react';
+          },
+        },
+      },
+    },
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY),
     },

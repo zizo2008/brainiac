@@ -2,14 +2,18 @@ import React, { useState, useEffect, useRef } from 'react';
 import { Game, UserProfile, GamePlayer } from '../types';
 import { db, auth } from '../firebase';
 import { doc, onSnapshot } from 'firebase/firestore';
-import { getPdfUrl } from '../utils/pdfMap';
 import { updateGameProgress, finishGame, updateStats, updateMultiplayerStats } from '../services/db';
 import { generateSeededQuestions } from '../utils/random';
+import {
+  loadSubjectMetadata,
+  renderQuestionUrl,
+  getCachedQuestionUrl,
+  imageUrlToBase64,
+} from '../utils/pdfEngine';
 import { ThemeIcon } from './ThemeIcon';
 import WholePaperQuiz from './WholePaperQuiz';
 import BookmarkModal from './BookmarkModal';
 import { isGlobalPremium, hasPremiumForLevel } from '../utils/premium';
-import { TrimmedImage } from './TrimmedImage';
 import { motion } from 'motion/react';
 
 
@@ -41,6 +45,8 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
   const [explainingIndex, setExplainingIndex] = useState<number | null>(null);
   
   const localAnswerCountRef = useRef<number | null>(null);
+  const allValidQuestionsRef = useRef<any[]>([]);
+  const renderReqIdRef = useRef(0);
   const isHost = auth.currentUser?.uid === game.hostId;
 
   const myPlayer = gameState.players?.[auth.currentUser?.uid || ''];
@@ -99,37 +105,11 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
   const loadPdf = async () => {
     try {
       setLoadingMsg(`Loading ${game.subject} questions...`);
-      const getFileName = (subj: string, lvl?: string) => {
-        if (subj === 'economics') return 'econ';
-        const baseNames: Record<string, string> = {
-          chemistry: 'chem',
-          physics: 'phy',
-          biology: 'bio',
-          economics: 'econ',
-          accounting: 'acc'
-        };
-        const base = baseNames[subj] || subj;
-        if (subj === 'economics') {
-          if (lvl === 'a_level') return 'econal';
-          return 'econ';
-        }
-        if (subj === 'accounting') {
-          if (lvl === 'a_level') return 'accal';
-          return 'accol';
-        }
-        if (lvl === 'core') return `${base}cr`;
-        if (lvl === 'a_level') return `${base}al`;
-        return base;
-      };
-      const fileName = getFileName(game.subject, game.level);
-      
       let validQs: any[] = [];
       try {
-        const res = await fetch(`/data/${fileName}.json`);
-        if (res.ok) {
-          const data = await res.json();
-          validQs = data.validQuestions || [];
-        }
+        const dataset = await loadSubjectMetadata(game.subject, game.level);
+        validQs = dataset.validQuestions || [];
+        allValidQuestionsRef.current = validQs;
       } catch (err) {
         console.error("Failed to load pre-parsed JSON", err);
       }
@@ -165,7 +145,7 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
         }
 
         setPdfLoaded(true);
-        renderQuestion(generatedQs[0]);
+        renderQuestion(generatedQs[0], generatedQs, 0);
         
 
       } else {
@@ -177,13 +157,39 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
     }
   };
 
-  const renderQuestion = async (q: any) => {
-    setQuestionImage(null);
-    setImageLoaded(false);
+  const renderQuestion = async (q: any, list: any[] = questions, idx: number = currentQuestionIndex) => {
     setSelectedAnswer(null);
     setIsCorrect(null);
-    
-    setQuestionImage(`/extracted_images/${game.subject === 'economics' ? (game.level === 'a_level' ? 'econal' : 'econ') : game.subject === 'accounting' ? (game.level === 'a_level' ? 'accal' : 'accol') : game.subject === 'chemistry' ? (game.level === 'a_level' ? 'chemal' : game.level === 'core' ? 'chemcr' : 'chem') : game.level === 'core' ? game.subject.slice(0,3) + 'cr' : game.level === 'a_level' ? game.subject.slice(0,3) + 'al' : game.subject.slice(0,3)}/${q.examIndex}_${q.qNumber}.png`);
+
+    const reqId = ++renderReqIdRef.current;
+    const cached = getCachedQuestionUrl(game.subject, game.level, q);
+    if (cached) {
+      setQuestionImage(cached);
+      setImageLoaded(true);
+    } else {
+      setQuestionImage(null);
+      setImageLoaded(false);
+      renderQuestionUrl(game.subject, game.level, q, { priority: 'high' })
+        .then((url) => {
+          if (renderReqIdRef.current === reqId) {
+            setQuestionImage(url);
+            setImageLoaded(true);
+          }
+        })
+        .catch(() => {
+          if (renderReqIdRef.current === reqId) {
+            setImageLoaded(true);
+          }
+        });
+    }
+
+    // Lookahead pre-render next 3 questions in the match
+    for (let offset = 1; offset <= 3; offset++) {
+      const upcoming = list[idx + offset];
+      if (upcoming) {
+        renderQuestionUrl(game.subject, game.level, upcoming, { priority: 'low' }).catch(() => {});
+      }
+    }
   };
 
   const handleAnswer = async (ans: string) => {
@@ -250,17 +256,19 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
   };
 
   const handleNext = async () => {
-    if (currentQuestionIndex + 1 < questions.length) {
-      setCurrentQuestionIndex(prev => prev + 1);
-      renderQuestion(questions[currentQuestionIndex + 1]);
+    const nextIdx = currentQuestionIndex + 1;
+    if (nextIdx < questions.length) {
+      setCurrentQuestionIndex(nextIdx);
+      renderQuestion(questions[nextIdx], questions, nextIdx);
     } else if (game.mode === 'time') {
-      const validQs = [];
+      const validQs = allValidQuestionsRef.current;
       if (validQs.length > 0) {
         const moreIndices = generateSeededQuestions(game.code + auth.currentUser?.uid + 'more' + currentQuestionIndex, validQs.length, 50);
         const moreQs = moreIndices.map(idx => validQs[idx % validQs.length]);
-        setQuestions(prev => [...prev, ...moreQs]);
-        setCurrentQuestionIndex(prev => prev + 1);
-        renderQuestion(moreQs[0]);
+        const combined = [...questions, ...moreQs];
+        setQuestions(combined);
+        setCurrentQuestionIndex(nextIdx);
+        renderQuestion(moreQs[0], combined, nextIdx);
       }
     } else {
       handleGameEnd();
@@ -417,7 +425,7 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
                       <div className="flex flex-col sm:flex-row gap-6">
                         <div className="w-full sm:w-1/2 bg-white rounded-xl p-2 flex items-center justify-center">
                           {ans.questionImage ? (
-                            <TrimmedImage src={ans.questionImage} alt="Question" className="max-h-32 max-w-full mx-auto object-contain" />
+                            <img src={ans.questionImage} alt="Question" className="max-h-32 max-w-full mx-auto object-contain" />
                           ) : (
                             <div className="h-32 flex items-center justify-center text-xs text-gray-400">Image not available</div>
                           )}
@@ -447,13 +455,18 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
                                     try {
                                       const { GoogleGenAI } = await import('@google/genai');
                                       const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-                                      const base64Data = ans.questionImage.split(',')[1];
+                                      const useTextOnly = Boolean(!ans.question.hasDiagram && ans.question.text);
+                                      const contents = useTextOnly
+                                        ? [
+                                            `Explain step-by-step why the correct answer to this ${game.subject} multiple choice question is ${ans.question.answer}. Keep it concise and educational.\n\nQuestion:\n${ans.question.text}`
+                                          ]
+                                        : [
+                                            { inlineData: { data: await imageUrlToBase64(ans.questionImage), mimeType: 'image/webp' } },
+                                            `Explain step-by-step why the correct answer to this ${game.subject} multiple choice question is ${ans.question.answer}. Keep it concise and educational.`
+                                          ];
                                       const response = await ai.models.generateContent({
                                         model: 'gemini-2.5-flash',
-                                        contents: [
-                                          { inlineData: { data: base64Data, mimeType: 'image/png' } },
-                                          `Explain step-by-step why the correct answer to this ${game.subject} multiple choice question is ${ans.question.answer}. Keep it concise and educational.`
-                                        ]
+                                        contents
                                       });
                                       setExplanations(prev => ({ ...prev, [idx]: response.text }));
                                     } catch (e) {
@@ -553,7 +566,7 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
       <div className="h-full flex flex-col max-w-4xl mx-auto p-4 sm:p-6 w-full">
         <div className="flex-1 overflow-y-auto min-h-0 w-full">
           <WholePaperQuiz
-            
+            level={game.level}
             questions={questions}
             subject={game.subject}
             examCode={game.targetExamCode || ''}
@@ -688,21 +701,13 @@ export default function MultiplayerGame({ game, userProfile, onExit, activeTheme
           className={`${themes[activeTheme].card} rounded-2xl sm:rounded-3xl shadow-sm border ${themes[activeTheme].border} overflow-hidden mb-4 sm:mb-6`}
         >
           <div className={`p-2 sm:p-4 min-h-[150px] flex items-center justify-center ${themes[activeTheme].card} overflow-x-auto custom-scrollbar`}>
-            {questionImage ? (
-              <div className="relative w-full flex items-center justify-center min-h-[150px]">
-                {!imageLoaded && questionImage !== 'loading' && (
-                  <div className="absolute inset-0 flex items-center justify-center z-10">
-                    <div className={`animate-spin rounded-full h-8 w-8 sm:h-10 sm:w-10 border-b-2 ${themes[activeTheme].accent}`}></div>
-                  </div>
-                )}
-                <TrimmedImage 
-                  src={questionImage} 
-                  alt="Question" 
-                  onLoad={() => setImageLoaded(true)}
-                  onError={() => setImageLoaded(true)}
-                  className={`max-w-full mx-auto h-auto max-h-[50vh] object-contain mix-blend-multiply dark:mix-blend-screen dark:invert transition-opacity duration-300 ${!imageLoaded ? 'opacity-0' : 'opacity-100'}`} 
-                />
-              </div>
+            {questionImage && imageLoaded ? (
+              <img
+                src={questionImage}
+                alt="Question"
+                style={{ display: 'block', width: '100%', height: 'auto', maxHeight: '50vh' }}
+                className="max-w-full mx-auto object-contain mix-blend-multiply dark:mix-blend-screen dark:invert"
+              />
             ) : (
               <div className={`animate-spin rounded-full h-8 w-8 sm:h-10 sm:w-10 border-b-2 ${themes[activeTheme].accent}`}></div>
             )}
