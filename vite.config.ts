@@ -33,7 +33,7 @@ export default defineConfig(({mode}) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-          globIgnores: ['**/extracted_images/**', '**/brain-*/**', '**/*.pdf', '**/*.zip'],
+          globIgnores: ['**/extracted_images/**', '**/brain-*/**', '**/*.pdf', '**/*.part*', '**/*.zip'],
           navigateFallbackDenylist: [/^\/.*\.pdf$/i, /^\/data\/.*\.json$/i],
           runtimeCaching: [
             {
