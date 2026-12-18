@@ -10,6 +10,8 @@ import {
   renderQuestionUrl,
   getCachedQuestionUrl,
   warmPdfDocument,
+  warmPdfWorker,
+  prefetchSubjectIntent,
   imageUrlToBase64,
 } from './utils/pdfEngine';
 import { isGlobalPremium, hasPremiumForLevel } from './utils/premium';
@@ -163,10 +165,29 @@ const isQuestionValid = (subject: string, text: string): boolean => {
 
 export default function App() {
   const [user, setUser] = useState<any>(null);
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [profileLoaded, setProfileLoaded] = useState(false);
-  const [isGuest, setIsGuest] = useState(true);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(() => {
+    try {
+      const cached = localStorage.getItem('brainiac_profile_cache');
+      return cached ? (JSON.parse(cached) as UserProfile) : null;
+    } catch {
+      return null;
+    }
+  });
+  const [authLoading, setAuthLoading] = useState(false);
+  const [profileLoaded, setProfileLoaded] = useState<boolean>(() => {
+    try {
+      return Boolean(localStorage.getItem('brainiac_profile_cache'));
+    } catch {
+      return false;
+    }
+  });
+  const [isGuest, setIsGuest] = useState<boolean>(() => {
+    try {
+      return !localStorage.getItem('brainiac_profile_cache');
+    } catch {
+      return true;
+    }
+  });
   const [showAuthModal, setShowAuthModal] = useState(false);
   const [guestQuestionsCount, setGuestQuestionsCount] = useState<number>(() => {
     try {
@@ -310,7 +331,9 @@ export default function App() {
       setUser(currentUser);
       if (currentUser) {
         setIsGuest(false);
+        setAuthLoading(false);
       } else {
+        try { localStorage.removeItem('brainiac_profile_cache'); } catch {}
         setUserProfile(null);
         setProfileLoaded(false);
         setAuthLoading(false);
@@ -319,24 +342,22 @@ export default function App() {
       }
     });
     return unsubscribe;
-  }, [isGuest]);
+  }, []);
 
   useEffect(() => {
     if (!user || !user.uid) {
-      setUserProfile(null);
-      setProfileLoaded(false);
       return;
     }
 
-    // Reset profile state when a new user is detected
-    setProfileLoaded(false);
-    setUserProfile(null);
+    // Keep cached profile visible if it matches the signed-in uid so UI never flashes
+    setUserProfile((prev) => (prev && prev.uid === user.uid ? prev : null));
 
     const userRef = doc(db, 'users', user.uid);
     const unsubscribe = onSnapshot(userRef, async (docSnap) => {
       if (docSnap.exists()) {
         const data = docSnap.data() as UserProfile;
         setUserProfile(data);
+        try { localStorage.setItem('brainiac_profile_cache', JSON.stringify(data)); } catch {}
         if (localAnswerCountRef.current === null) {
           localAnswerCountRef.current = data.totalAnswered || 0;
         }
@@ -423,7 +444,12 @@ export default function App() {
     return cache;
   };
 
-  // Preload question metadata and warm priority + secondary questions via HTTP Range PDF engine
+  // Pre-spawn PDF.js Web Worker during browser idle time
+  useEffect(() => {
+    warmPdfWorker();
+  }, []);
+
+  // Streamed startup preloader: warms #1 priority subject immediately, then sequences remaining subjects one by one
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(async () => {
@@ -450,6 +476,7 @@ export default function App() {
       }
 
       allSubjects.forEach((subj) => {
+        if (level === 'core' && (subj === 'economics' || subj === 'accounting')) return;
         const k = `${subj}_${level}`;
         if (!seenKeys.has(k)) {
           seenKeys.add(k);
@@ -458,27 +485,53 @@ export default function App() {
       });
 
       const queue = [...prioritized, ...rest];
+      if (queue.length === 0) return;
 
-      // Fetch lightweight JSON metadata in parallel first
-      await Promise.allSettled(
-        queue.map(({ subj, lvl }) => hydrateCacheForSubject(subj, lvl))
-      );
+      // 1. Hydrate & render the top subject immediately so first click is instant
+      const first = queue[0];
+      try {
+        const firstCache = await hydrateCacheForSubject(first.subj, first.lvl);
+        if (!cancelled && firstCache.validQuestions.length > 0) {
+          const pool = [...firstCache.validQuestions];
+          const firstPicks: Question[] = [];
+          for (let i = 0; i < first.count && pool.length > 0; i++) {
+            firstPicks.push(pool.splice(Math.floor(Math.random() * pool.length), 1)[0]);
+          }
+          // Render 1st question right away before fanning out to remaining subjects
+          if (firstPicks[0]) {
+            await renderQuestionUrl(first.subj, first.lvl, firstPicks[0], { priority: 'low' }).catch(() => {});
+          }
+          for (let i = 1; i < firstPicks.length; i++) {
+            if (cancelled) return;
+            renderQuestionUrl(first.subj, first.lvl, firstPicks[i], { priority: 'low' }).catch(() => {});
+          }
+        }
+      } catch {
+        // Ignore background warm-up errors
+      }
 
       if (cancelled) return;
 
-      // Queue low-priority PDF slice renders (4 for priority subjects, 2 for others)
-      for (const { subj, lvl, count } of queue) {
+      // 2. Hydrate remaining subjects' JSON metadata in parallel (small JSON files)
+      const remaining = queue.slice(1);
+      await Promise.allSettled(
+        remaining.map(({ subj, lvl }) => hydrateCacheForSubject(subj, lvl))
+      );
+
+      // 3. Sequentially warm PDF slices one subject at a time to avoid bandwidth contention
+      for (const { subj, lvl, count } of remaining) {
         if (cancelled) return;
         const cache = getCache(subj, lvl);
         if (cache.validQuestions.length === 0) continue;
         const pool = [...cache.validQuestions];
         for (let i = 0; i < count && pool.length > 0; i++) {
+          if (cancelled) return;
           const idx = Math.floor(Math.random() * pool.length);
           const q = pool.splice(idx, 1)[0];
-          renderQuestionUrl(subj, lvl, q, { priority: 'low' }).catch(() => {});
+          await renderQuestionUrl(subj, lvl, q, { priority: 'low' }).catch(() => {});
         }
       }
-    }, 250);
+    }, 80);
 
     return () => {
       cancelled = true;
@@ -994,6 +1047,7 @@ export default function App() {
 
   const handleLogout = async () => {
     await signOut(auth);
+    try { localStorage.removeItem('brainiac_profile_cache'); } catch {}
     setIsGuest(true);
     setIsProfileModalOpen(false);
     setIsFriendHubModalOpen(false);
@@ -1232,6 +1286,8 @@ export default function App() {
               )}
               <div className="flex flex-row gap-2 sm:gap-4 overflow-x-auto custom-scrollbar pb-2 shrink-0">
               <button 
+                onMouseEnter={() => prefetchSubjectIntent('chemistry', level)}
+                onTouchStart={() => prefetchSubjectIntent('chemistry', level)}
                 onClick={() => quizMode === 'vault' ? setSubject('chemistry') : loadSubjectPdf('chemistry')}
                 className={`flex-1 min-w-[100px] sm:min-w-0 flex flex-col items-center justify-center h-28 sm:h-48 p-2 sm:p-6 rounded-xl sm:rounded-2xl border-2 ${themes[activeTheme].border} hover:${themes[activeTheme].accentBg} transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] group`}
               >
@@ -1240,6 +1296,8 @@ export default function App() {
               </button>
               
               <button 
+                onMouseEnter={() => prefetchSubjectIntent('physics', level)}
+                onTouchStart={() => prefetchSubjectIntent('physics', level)}
                 onClick={() => quizMode === 'vault' ? setSubject('physics') : loadSubjectPdf('physics')}
                 className={`flex-1 min-w-[100px] sm:min-w-0 flex flex-col items-center justify-center h-28 sm:h-48 p-2 sm:p-6 rounded-xl sm:rounded-2xl border-2 ${themes[activeTheme].border} hover:${themes[activeTheme].accentBg} transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] group`}
               >
@@ -1248,6 +1306,8 @@ export default function App() {
               </button>
 
               <button 
+                onMouseEnter={() => prefetchSubjectIntent('biology', level)}
+                onTouchStart={() => prefetchSubjectIntent('biology', level)}
                 onClick={() => quizMode === 'vault' ? setSubject('biology') : loadSubjectPdf('biology')}
                 className={`flex-1 min-w-[100px] sm:min-w-0 flex flex-col items-center justify-center h-28 sm:h-48 p-2 sm:p-6 rounded-xl sm:rounded-2xl border-2 ${themes[activeTheme].border} hover:${themes[activeTheme].accentBg} transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] group`}
               >
@@ -1258,6 +1318,8 @@ export default function App() {
               {level !== 'core' && (
                 <>
                   <button 
+                    onMouseEnter={() => prefetchSubjectIntent('economics', level)}
+                    onTouchStart={() => prefetchSubjectIntent('economics', level)}
                     onClick={() => {
                       if (userProfile && !hasPremiumForLevel(userProfile, level)) {
                         const today = new Date().toISOString().split('T')[0];
@@ -1281,6 +1343,8 @@ export default function App() {
                   </button>
 
                   <button 
+                    onMouseEnter={() => prefetchSubjectIntent('accounting', level)}
+                    onTouchStart={() => prefetchSubjectIntent('accounting', level)}
                     onClick={() => quizMode === 'vault' ? setSubject('accounting') : loadSubjectPdf('accounting')}
                     className={`flex-1 min-w-[100px] sm:min-w-0 flex flex-col items-center justify-center h-28 sm:h-48 p-2 sm:p-6 rounded-xl sm:rounded-2xl border-2 ${themes[activeTheme].border} hover:${themes[activeTheme].accentBg} transition-all duration-300 hover:scale-[1.02] active:scale-[0.98] group`}
                   >

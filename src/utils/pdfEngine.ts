@@ -1,6 +1,6 @@
 import type * as pdfjsLib from 'pdfjs-dist';
 import { getPdfJs } from './pdfjs';
-import { getCacheData, setCache } from './indexedDB';
+import { getCacheData, setCache, getCachedBlob, setCachedBlob } from './indexedDB';
 import type { Level, Question } from '../types';
 
 export interface SubjectDataset {
@@ -8,6 +8,14 @@ export interface SubjectDataset {
   markSchemes: Record<number, Record<number, string>>;
   examCodes: Record<number, string>;
   extractedQuestions: Question[];
+}
+
+// Coordinates in /data/*.json were generated at scale = 2.0
+const JSON_COORD_SCALE = 2.0;
+
+function getRenderScale(): number {
+  const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1.5 : 1.75;
+  return Math.min(2.0, Math.max(1.5, dpr));
 }
 
 export function getSubjectPrefix(subj: string, lvl?: Level | string): string {
@@ -33,6 +41,18 @@ export function getQuestionCacheKey(
   qNumber: number
 ): string {
   return `${getSubjectPrefix(subj, lvl)}:${examIndex}_${qNumber}`;
+}
+
+/** Pre-spawns the PDF.js Web Worker during browser idle time so first click skips worker init latency */
+export function warmPdfWorker(): void {
+  const run = () => {
+    getPdfJs().catch(() => {});
+  };
+  if (typeof window !== 'undefined' && 'requestIdleCallback' in window) {
+    (window as any).requestIdleCallback(run, { timeout: 800 });
+  } else {
+    setTimeout(run, 120);
+  }
 }
 
 // --- Metadata Loader (Deduplicated + Memory + IndexedDB v2) ---
@@ -66,7 +86,7 @@ export async function loadSubjectMetadata(
         return dataset;
       }
     } catch {
-      // IndexedDB unavailable or private mode; fall through to network fetch
+      // Fall through to network fetch
     }
 
     const res = await fetch(`/data/${prefix}.json`);
@@ -101,7 +121,7 @@ export function getCachedSubjectMetadata(
   return metadataMemCache.get(getSubjectPrefix(subj, lvl));
 }
 
-// --- PDF Document Pool (HTTP Range streaming, LRU capped) ---
+// --- PDF Document Pool (256 KB HTTP Range streaming, LRU capped) ---
 const MAX_OPEN_PDFS = 5;
 const pdfDocLru = new Map<string, pdfjsLib.PDFDocumentProxy>();
 const pdfDocInFlight = new Map<string, Promise<pdfjsLib.PDFDocumentProxy>>();
@@ -127,7 +147,8 @@ export async function getPdfDocument(prefix: string): Promise<pdfjsLib.PDFDocume
       url: `/${prefix}.pdf`,
       disableAutoFetch: true,
       disableStream: true,
-      rangeChunkSize: 65536,
+      // 256 KB range chunks fetch trailer + xref + page catalog in 2x fewer round-trips
+      rangeChunkSize: 262144,
     });
     const doc = await loadingTask.promise;
 
@@ -136,7 +157,6 @@ export async function getPdfDocument(prefix: string): Promise<pdfjsLib.PDFDocume
       if (oldestKey) {
         const oldestDoc = pdfDocLru.get(oldestKey);
         pdfDocLru.delete(oldestKey);
-        // Evict any cached page canvases belonging to this PDF
         for (const [pageKey, canvas] of pageCanvasLru.entries()) {
           if (pageKey.startsWith(`${oldestKey}:`)) {
             canvas.width = 0;
@@ -160,11 +180,34 @@ export async function getPdfDocument(prefix: string): Promise<pdfjsLib.PDFDocume
   }
 }
 
-/** Warm up the PDF xref/header (~64KB Range request) without downloading the whole PDF */
 export function warmPdfDocument(subj: string, lvl?: Level | string): void {
   const prefix = getSubjectPrefix(subj, lvl);
   if (pdfDocLru.has(prefix) || pdfDocInFlight.has(prefix)) return;
   getPdfDocument(prefix).catch(() => {});
+}
+
+/** Hover/touch intent prefetcher: hydrates metadata + warms PDF xref + pre-renders 1 question */
+const prefetchedIntentSet = new Set<string>();
+export function prefetchSubjectIntent(subj: string, lvl?: Level | string): void {
+  const prefix = getSubjectPrefix(subj, lvl);
+  if (prefetchedIntentSet.has(prefix)) return;
+  prefetchedIntentSet.add(prefix);
+
+  warmPdfWorker();
+  loadSubjectMetadata(subj, lvl)
+    .then((dataset) => {
+      if (dataset.validQuestions.length === 0) return;
+      // Check if at least 1 question is already in memory cache
+      const hasWarm = dataset.validQuestions.some((q) =>
+        questionUrlLru.has(`${prefix}:${q.examIndex}_${q.qNumber}`)
+      );
+      if (!hasWarm) {
+        const q =
+          dataset.validQuestions[Math.floor(Math.random() * dataset.validQuestions.length)];
+        renderQuestionUrl(subj, lvl, q, { priority: 'low' }).catch(() => {});
+      }
+    })
+    .catch(() => {});
 }
 
 // --- Full-Page Canvas LRU Cache (for WholePaper / multi-question pages) ---
@@ -175,9 +218,10 @@ const pageCanvasInFlight = new Map<string, Promise<HTMLCanvasElement>>();
 async function getRenderedPageCanvas(
   pdfDoc: pdfjsLib.PDFDocumentProxy,
   prefix: string,
-  pageIndex: number
+  pageIndex: number,
+  scale: number
 ): Promise<HTMLCanvasElement> {
-  const pageKey = `${prefix}:${pageIndex}`;
+  const pageKey = `${prefix}:${pageIndex}@${scale}`;
   const cached = pageCanvasLru.get(pageKey);
   if (cached) {
     touchLru(pageCanvasLru, pageKey, cached);
@@ -189,7 +233,7 @@ async function getRenderedPageCanvas(
 
   const promise = (async () => {
     const page = await pdfDoc.getPage(pageIndex);
-    const viewport = page.getViewport({ scale: 2.0 });
+    const viewport = page.getViewport({ scale });
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
@@ -231,17 +275,16 @@ async function getRenderedPageCanvas(
   }
 }
 
-// --- Fast Uint32 4-Edge Trim & Off-Main-Thread Blob Encoder ---
-function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string> {
+// --- Fast Strided 4-Edge Trim & Off-Main-Thread Blob Encoder ---
+function trimBandCanvasToBlob(bandCanvas: HTMLCanvasElement): Promise<Blob | null> {
   const w = bandCanvas.width;
   const h = bandCanvas.height;
   const ctx = bandCanvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || w <= 0 || h <= 0) return Promise.resolve('');
+  if (!ctx || w <= 0 || h <= 0) return Promise.resolve(null);
 
   const imgData = ctx.getImageData(0, 0, w, h);
   const data = imgData.data;
 
-  // Pixel is ink if any RGB channel < 215
   const isInk = (idx: number) =>
     data[idx] < 215 || data[idx + 1] < 215 || data[idx + 2] < 215;
 
@@ -249,10 +292,10 @@ function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string>
   for (let y = 0; y < h; y++) {
     let inkCount = 0;
     const rowStart = y * w * 4;
-    for (let x = 0; x < w; x++) {
-      if (isInk(rowStart + x * 4) && ++inkCount > 4) break;
+    for (let x = 0; x < w; x += 2) {
+      if (isInk(rowStart + x * 4) && ++inkCount > 3) break;
     }
-    if (inkCount > 4) {
+    if (inkCount > 3) {
       top = y;
       break;
     }
@@ -262,10 +305,10 @@ function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string>
   for (let y = h - 1; y >= top; y--) {
     let inkCount = 0;
     const rowStart = y * w * 4;
-    for (let x = 0; x < w; x++) {
-      if (isInk(rowStart + x * 4) && ++inkCount > 4) break;
+    for (let x = 0; x < w; x += 2) {
+      if (isInk(rowStart + x * 4) && ++inkCount > 3) break;
     }
-    if (inkCount > 4) {
+    if (inkCount > 3) {
       bottom = y;
       break;
     }
@@ -276,10 +319,10 @@ function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string>
   for (let x = marginX; x < w - marginX; x++) {
     let inkCount = 0;
     const colOffset = x * 4;
-    for (let y = top; y <= bottom; y++) {
-      if (isInk(y * w * 4 + colOffset) && ++inkCount > 3) break;
+    for (let y = top; y <= bottom; y += 2) {
+      if (isInk(y * w * 4 + colOffset) && ++inkCount > 2) break;
     }
-    if (inkCount > 3) {
+    if (inkCount > 2) {
       left = x;
       break;
     }
@@ -289,16 +332,16 @@ function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string>
   for (let x = w - 1 - marginX; x >= Math.max(marginX, left); x--) {
     let inkCount = 0;
     const colOffset = x * 4;
-    for (let y = top; y <= bottom; y++) {
-      if (isInk(y * w * 4 + colOffset) && ++inkCount > 3) break;
+    for (let y = top; y <= bottom; y += 2) {
+      if (isInk(y * w * 4 + colOffset) && ++inkCount > 2) break;
     }
-    if (inkCount > 3) {
+    if (inkCount > 2) {
       right = x;
       break;
     }
   }
 
-  const pad = 14;
+  const pad = 12;
   top = Math.max(0, top - pad);
   bottom = Math.min(h - 1, bottom + pad);
   left = Math.max(0, left - pad);
@@ -311,33 +354,44 @@ function trimBandCanvasToBlobUrl(bandCanvas: HTMLCanvasElement): Promise<string>
   out.width = trimW;
   out.height = trimH;
   const outCtx = out.getContext('2d', { alpha: false });
-  if (!outCtx) return Promise.resolve('');
+  if (!outCtx) return Promise.resolve(null);
 
   outCtx.fillStyle = '#ffffff';
   outCtx.fillRect(0, 0, trimW, trimH);
   outCtx.drawImage(bandCanvas, left, top, trimW, trimH, 0, 0, trimW, trimH);
 
-  return new Promise<string>((resolve) => {
+  return new Promise<Blob | null>((resolve) => {
     out.toBlob(
       (blob) => {
         out.width = 0;
         out.height = 0;
-        if (blob) {
-          resolve(URL.createObjectURL(blob));
-        } else {
-          resolve('');
-        }
+        resolve(blob);
       },
       'image/webp',
-      0.92
+      0.9
     );
   });
 }
 
-// --- Rendered Question Blob-URL LRU Cache + Priority Scheduler ---
-const MAX_CACHED_QUESTIONS = 160;
+// --- Rendered Question Blob-URL LRU + Persistent IDB Cache + Dedicated Priority Lanes ---
+const MAX_CACHED_QUESTIONS = 180;
 const questionUrlLru = new Map<string, string>();
 const questionInFlight = new Map<string, Promise<string>>();
+
+function storeQuestionBlobUrl(key: string, blobUrl: string): void {
+  if (!blobUrl) return;
+  if (questionUrlLru.size >= MAX_CACHED_QUESTIONS && !questionUrlLru.has(key)) {
+    const oldestKey = questionUrlLru.keys().next().value;
+    if (oldestKey) {
+      const oldUrl = questionUrlLru.get(oldestKey);
+      questionUrlLru.delete(oldestKey);
+      if (oldUrl && oldUrl.startsWith('blob:')) {
+        setTimeout(() => URL.revokeObjectURL(oldUrl), 60_000);
+      }
+    }
+  }
+  touchLru(questionUrlLru, key, blobUrl);
+}
 
 type Priority = 'high' | 'low';
 interface QueueTask {
@@ -349,21 +403,41 @@ interface QueueTask {
 }
 
 const renderQueue: QueueTask[] = [];
-let activeRenders = 0;
-const MAX_CONCURRENT_RENDERS = 2;
+let activeHigh = 0;
+let activeLow = 0;
+const MAX_HIGH_CONCURRENCY = 2;
+const MAX_LOW_CONCURRENCY = 1;
 
 function pumpQueue(): void {
-  while (activeRenders < MAX_CONCURRENT_RENDERS && renderQueue.length > 0) {
-    // Pick highest priority task first
-    let idx = renderQueue.findIndex((t) => t.priority === 'high');
-    if (idx === -1) idx = 0;
-    const task = renderQueue.splice(idx, 1)[0];
-    activeRenders++;
+  // Always drain high-priority user requests first without waiting on background warm-ups
+  while (activeHigh < MAX_HIGH_CONCURRENCY) {
+    const highIdx = renderQueue.findIndex((t) => t.priority === 'high');
+    if (highIdx === -1) break;
+    const task = renderQueue.splice(highIdx, 1)[0];
+    activeHigh++;
     task
       .run()
       .then(task.resolve, task.reject)
       .finally(() => {
-        activeRenders--;
+        activeHigh--;
+        pumpQueue();
+      });
+  }
+
+  // Only start low-priority preloads when NO high-priority request is running or waiting
+  while (
+    activeHigh === 0 &&
+    activeLow < MAX_LOW_CONCURRENCY &&
+    renderQueue.length > 0 &&
+    !renderQueue.some((t) => t.priority === 'high')
+  ) {
+    const task = renderQueue.shift()!;
+    activeLow++;
+    task
+      .run()
+      .then(task.resolve, task.reject)
+      .finally(() => {
+        activeLow--;
         pumpQueue();
       });
   }
@@ -382,7 +456,6 @@ export function getCachedQuestionUrl(
 
 export interface RenderQuestionOptions {
   priority?: Priority;
-  /** Set true when rendering sequential questions that often share pages (e.g. WholePaperQuiz) */
   cachePage?: boolean;
 }
 
@@ -402,105 +475,117 @@ export function renderQuestionUrl(
     return Promise.resolve(cached);
   }
 
-  // Upgrade priority if already queued at low priority
   if (priority === 'high') {
     const queued = renderQueue.find((t) => t.key === key);
-    if (queued) queued.priority = 'high';
+    if (queued) {
+      queued.priority = 'high';
+      pumpQueue();
+    }
   }
 
   const inflight = questionInFlight.get(key);
   if (inflight) return inflight;
 
-  const promise = new Promise<string>((resolve, reject) => {
-    renderQueue.push({
-      key,
-      priority,
-      resolve,
-      reject,
-      run: async () => {
-        const cropY = Math.max(0, Math.floor(q.startY));
-        const cropHeight = Math.max(20, Math.ceil(q.endY - q.startY));
-        const pdfDoc = await getPdfDocument(prefix);
+  const promise = (async (): Promise<string> => {
+    // Fast local IndexedDB lookup (~2ms, bypasses queue + network + PDF parsing!)
+    try {
+      const persistedBlob = await getCachedBlob(key);
+      if (persistedBlob && persistedBlob.size > 0) {
+        const existingUrl = questionUrlLru.get(key);
+        if (existingUrl) return existingUrl;
+        const url = URL.createObjectURL(persistedBlob);
+        storeQuestionBlobUrl(key, url);
+        return url;
+      }
+    } catch {
+      // Fall through to live PDF render
+    }
 
-        const pageKey = `${prefix}:${q.pageIndex}`;
-        const usePageCache = Boolean(options.cachePage || pageCanvasLru.has(pageKey));
+    return new Promise<string>((resolve, reject) => {
+      renderQueue.push({
+        key,
+        priority,
+        resolve,
+        reject,
+        run: async () => {
+          const hitAfterWait = questionUrlLru.get(key);
+          if (hitAfterWait) return hitAfterWait;
 
-        let bandCanvas: HTMLCanvasElement;
+          const scale = getRenderScale();
+          const scaleRatio = scale / JSON_COORD_SCALE;
+          const cropY = Math.max(0, Math.floor(q.startY * scaleRatio));
+          const cropHeight = Math.max(20, Math.ceil((q.endY - q.startY) * scaleRatio));
+          const pdfDoc = await getPdfDocument(prefix);
 
-        if (usePageCache) {
-          const fullPage = await getRenderedPageCanvas(pdfDoc, prefix, q.pageIndex);
-          const safeHeight = Math.min(cropHeight, Math.max(1, fullPage.height - cropY));
-          bandCanvas = document.createElement('canvas');
-          bandCanvas.width = fullPage.width;
-          bandCanvas.height = safeHeight;
-          const bCtx = bandCanvas.getContext('2d', { alpha: false });
-          if (!bCtx) throw new Error('2D context unavailable');
-          bCtx.fillStyle = '#ffffff';
-          bCtx.fillRect(0, 0, bandCanvas.width, safeHeight);
-          bCtx.drawImage(
-            fullPage,
-            0,
-            cropY,
-            fullPage.width,
-            safeHeight,
-            0,
-            0,
-            fullPage.width,
-            safeHeight
-          );
-        } else {
-          // Direct slice render: rasterize ONLY [cropY, cropY + cropHeight]
-          const page = await pdfDoc.getPage(q.pageIndex);
-          const slicedViewport = page.getViewport({ scale: 2.0, offsetY: -cropY });
-          bandCanvas = document.createElement('canvas');
-          bandCanvas.width = Math.ceil(slicedViewport.width);
-          bandCanvas.height = cropHeight;
-          const bCtx = bandCanvas.getContext('2d', {
-            alpha: false,
-            willReadFrequently: true,
-          });
-          if (!bCtx) throw new Error('2D context unavailable');
-          bCtx.fillStyle = '#ffffff';
-          bCtx.fillRect(0, 0, bandCanvas.width, cropHeight);
+          const pageKey = `${prefix}:${q.pageIndex}@${scale}`;
+          const usePageCache = Boolean(options.cachePage || pageCanvasLru.has(pageKey));
 
-          await page.render({
-            canvasContext: bCtx,
-            viewport: slicedViewport,
-            background: 'rgb(255,255,255)',
-            annotationMode: 0,
-          }).promise;
-          page.cleanup();
-        }
+          let bandCanvas: HTMLCanvasElement;
 
-        let blobUrl = '';
-        try {
-          blobUrl = await trimBandCanvasToBlobUrl(bandCanvas);
-        } finally {
-          bandCanvas.width = 0;
-          bandCanvas.height = 0;
-        }
+          if (usePageCache) {
+            const fullPage = await getRenderedPageCanvas(pdfDoc, prefix, q.pageIndex, scale);
+            const safeHeight = Math.min(cropHeight, Math.max(1, fullPage.height - cropY));
+            bandCanvas = document.createElement('canvas');
+            bandCanvas.width = fullPage.width;
+            bandCanvas.height = safeHeight;
+            const bCtx = bandCanvas.getContext('2d', { alpha: false });
+            if (!bCtx) throw new Error('2D context unavailable');
+            bCtx.fillStyle = '#ffffff';
+            bCtx.fillRect(0, 0, bandCanvas.width, safeHeight);
+            bCtx.drawImage(
+              fullPage,
+              0,
+              cropY,
+              fullPage.width,
+              safeHeight,
+              0,
+              0,
+              fullPage.width,
+              safeHeight
+            );
+          } else {
+            const page = await pdfDoc.getPage(q.pageIndex);
+            const slicedViewport = page.getViewport({ scale, offsetY: -cropY });
+            bandCanvas = document.createElement('canvas');
+            bandCanvas.width = Math.ceil(slicedViewport.width);
+            bandCanvas.height = cropHeight;
+            const bCtx = bandCanvas.getContext('2d', {
+              alpha: false,
+              willReadFrequently: true,
+            });
+            if (!bCtx) throw new Error('2D context unavailable');
+            bCtx.fillStyle = '#ffffff';
+            bCtx.fillRect(0, 0, bandCanvas.width, cropHeight);
 
-        if (blobUrl) {
-          if (questionUrlLru.size >= MAX_CACHED_QUESTIONS) {
-            const oldestKey = questionUrlLru.keys().next().value;
-            if (oldestKey) {
-              const oldUrl = questionUrlLru.get(oldestKey);
-              questionUrlLru.delete(oldestKey);
-              // Do not revoke immediately in case a review screen still holds a reference;
-              // revoke after a grace window.
-              if (oldUrl && oldUrl.startsWith('blob:')) {
-                setTimeout(() => URL.revokeObjectURL(oldUrl), 60_000);
-              }
-            }
+            await page.render({
+              canvasContext: bCtx,
+              viewport: slicedViewport,
+              background: 'rgb(255,255,255)',
+              annotationMode: 0,
+            }).promise;
+            page.cleanup();
           }
-          touchLru(questionUrlLru, key, blobUrl);
-        }
 
-        return blobUrl;
-      },
+          let blob: Blob | null = null;
+          try {
+            blob = await trimBandCanvasToBlob(bandCanvas);
+          } finally {
+            bandCanvas.width = 0;
+            bandCanvas.height = 0;
+          }
+
+          if (!blob) return '';
+
+          const blobUrl = URL.createObjectURL(blob);
+          storeQuestionBlobUrl(key, blobUrl);
+          // Persist ~15KB WebP blob to IndexedDB so future visits load in ~2ms
+          setCachedBlob(key, blob).catch(() => {});
+          return blobUrl;
+        },
+      });
+      pumpQueue();
     });
-    pumpQueue();
-  });
+  })();
 
   questionInFlight.set(key, promise);
   promise.finally(() => {
@@ -510,7 +595,6 @@ export function renderQuestionUrl(
   return promise;
 }
 
-/** Converts a blob: or data: URL into raw base64 payload on demand (used only for diagram AI explanations) */
 export async function imageUrlToBase64(url: string): Promise<string> {
   if (!url) return '';
   if (url.startsWith('data:')) {
